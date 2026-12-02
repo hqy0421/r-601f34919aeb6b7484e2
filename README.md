@@ -36,6 +36,11 @@ The replay modifies and closes cycles in that ledger. Use a new path for each re
 | `POST /cycles/{cycle}/close` | Post that month and store its receipt. Repeating a completed close returns its original receipt. |
 | `GET /cycles/{cycle}` | Retrieve the immutable closed receipt. |
 | `GET /cycles/{cycle}/reconciliation` | Compare frozen line items with cycle totals and read opening and closing balances. |
+| `POST /disputes` | Open a dispute withholding cents on one journey's carrier share. New evidence returns 201, identical replay 200, and a competing payload with the same ID 409. |
+| `GET /disputes` | List disputes with the cents still withheld from each. |
+| `GET /disputes/{id}` | Read one dispute and its current remainder. |
+| `POST /disputes/{id}/release` | Return the dispute's remaining hold to disbursable. Repeating a completed release returns its original receipt. |
+| `GET /disbursements` | Split frozen payables into held and disbursable cents per journey share and per carrier. |
 
 Requests use JSON. `samples/month-end.json` contains the exact method, path and payload for each step. Timestamps use RFC 3339. Money uses integer cents. Resolution follows the reader alias effective at the tap instant. Run start determines the operating date, using UTC+08:00 and a 04:00 cutoff. Unknown runs and bad assignments remain visible for future correction. Run corrections replace the current published version and replay raw taps while closed receipts stay fixed.
 
@@ -44,3 +49,5 @@ A positive boarding opens a new journey. A zero-paid boarding joins the current 
 During a month preview, eligible events come from that or an earlier operating month. The service subtracts cumulative frozen postings from the current target for each journey and carrier. A later month can carry positive and negative changes for an old journey, including a reversal when corrected evidence invalidates the original posting. The sample initially posts January's 500 cents entirely to Alder. The late alight lets Birch's February leg join that journey. February posts Alder −167 and Birch +167, producing cumulative balances of Alder 333 and Birch 167. March has no repeated adjustment.
 
 The on-disk file is owned by one server process. In that process requests read consistent snapshots and writes are serialized, then replace the ledger with a complete file. Keep the local files on the same filesystem and use the default loopback bind for the example. The built-in health endpoint and HTTP tests need no network beyond the optional replay against localhost.
+
+Frozen cycle postings are the payable ledger and never change under a dispute. A dispute withholds part of one journey's carrier share from disbursement while the carrier's other shares still settle. The withheld remainder shrinks with the share's negative adjustments frozen after the dispute opened — a clawback consumes withheld cents before disbursable ones — and a share's disbursable cents never go below zero. Releasing returns only the remaining hold; neither the release nor its retry can alter frozen postings.

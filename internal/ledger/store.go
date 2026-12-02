@@ -23,6 +23,7 @@ type State struct {
 	Catalog    catalog.Catalog       `json:"catalog"`
 	Taps       map[string]events.Tap `json:"taps"`
 	Closed     []clearing.Snapshot   `json:"closed"`
+	Disputes   []clearing.Dispute    `json:"disputes"`
 }
 
 // Store coordinates requests within one process. Give each server its own file.
@@ -45,6 +46,7 @@ func Open(path, firstCycle string) (*Store, error) {
 		s.state = State{
 			Format: formatVersion, FirstCycle: firstCycle, Catalog: catalog.New(),
 			Taps: make(map[string]events.Tap), Closed: []clearing.Snapshot{},
+			Disputes: []clearing.Dispute{},
 		}
 		if err := s.write(s.state); err != nil {
 			return nil, err
@@ -60,6 +62,10 @@ func Open(path, firstCycle string) (*Store, error) {
 	if s.state.Format != formatVersion || s.state.FirstCycle != firstCycle ||
 		s.state.Catalog.Aliases == nil || s.state.Catalog.Runs == nil || s.state.Taps == nil || s.state.Closed == nil {
 		return nil, errors.New("ledger format, first cycle or required sections do not match")
+	}
+	// Ledgers written before disputes existed open with an empty section.
+	if s.state.Disputes == nil {
+		s.state.Disputes = []clearing.Dispute{}
 	}
 	expected := firstCycle
 	for _, snapshot := range s.state.Closed {

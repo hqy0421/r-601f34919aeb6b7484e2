@@ -206,3 +206,132 @@ func TestConcurrentCloseIsSingleAndSequential(t *testing.T) {
 	check(t, "one durable cycle", len(state.Closed), 1)
 	check(t, "one durable mutation", state.Revision, uint64(1))
 }
+
+type disputeReceipt struct {
+	ID         string `json:"id"`
+	JourneyID  string `json:"journey_id"`
+	Carrier    string `json:"carrier"`
+	Amount     int64  `json:"amount"`
+	AfterCycle string `json:"after_cycle"`
+	Remaining  int64  `json:"remaining"`
+	Held       int64  `json:"held"`
+	Returned   int64  `json:"returned"`
+	Released   bool   `json:"released"`
+	Status     string `json:"status"`
+}
+
+func revision(t *testing.T, h http.Handler) uint64 {
+	t.Helper()
+	return parse[struct {
+		Revision uint64 `json:"revision"`
+	}](t, request(t, h, step{Method: "GET", Path: "/cycles"}, http.StatusOK)).Revision
+}
+
+func TestDisputeHoldAdjustmentAndRelease(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "state.json")
+	h := httpapi.New(open(t, file), fixedNow)
+	steps := example(t)
+	for _, s := range steps[:5] {
+		request(t, h, s, http.StatusNoContent)
+	}
+	// A second alder run and journey: the carrier's other share must still settle.
+	request(t, h, step{Method: "PUT", Path: "/catalog/runs", Body: json.RawMessage(`{
+		"id": "A-0222", "route": "N9", "carrier": "alder", "vehicle": "N13",
+		"start": "2026-02-01T02:00:00+08:00", "end": "2026-02-01T02:40:00+08:00",
+		"stops": ["north", "quay", "junction"]}`)}, http.StatusNoContent)
+	for _, s := range steps[5:8] {
+		request(t, h, s, http.StatusCreated)
+	}
+	request(t, h, step{Method: "POST", Path: "/taps", Body: json.RawMessage(`{
+		"id": "west-board", "card": "demo-7", "run_id": "A-0222", "vehicle": "N13",
+		"reader": "N13-front", "code": "dock-n", "at": "2026-02-01T02:10:00+08:00",
+		"kind": "board", "paid_cents": 300}`)}, http.StatusCreated)
+
+	jan := parse[clearing.Report](t, request(t, h, steps[8], http.StatusOK))
+	check(t, "January payable", jan.Totals, clearing.Allocation{"alder": 800})
+	request(t, h, steps[9], http.StatusOK)
+
+	dispute := func(id, journey, carrier string, amount int64) step {
+		body, err := json.Marshal(map[string]any{
+			"id": id, "journey_id": journey, "carrier": carrier, "amount": amount})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return step{Method: "POST", Path: "/disputes", Body: body}
+	}
+	// Rejections: unknown share, overdrawn share, missing fields.
+	request(t, h, dispute("disp-x", "ghost", "alder", 1), http.StatusConflict)
+	request(t, h, dispute("disp-x", "west-board", "alder", 301), http.StatusConflict)
+	request(t, h, step{Method: "POST", Path: "/disputes", Body: json.RawMessage(
+		`{"id":"disp-x","journey_id":"west-board","carrier":"alder","amount":0}`)}, http.StatusBadRequest)
+
+	opened := request(t, h, dispute("disp-1", "north-board", "alder", 200), http.StatusCreated)
+	receipt := parse[disputeReceipt](t, opened)
+	check(t, "opened remainder", receipt.Remaining, int64(200))
+	check(t, "opened held", receipt.Held, int64(200))
+	check(t, "opened status", receipt.Status, "open")
+	check(t, "opened after cycle", receipt.AfterCycle, "2026-01")
+	before := revision(t, h)
+	check(t, "identical replay", string(request(t, h, dispute("disp-1", "north-board", "alder", 200), http.StatusOK)), string(opened))
+	check(t, "replay leaves revision", revision(t, h), before)
+	request(t, h, dispute("disp-1", "north-board", "alder", 250), http.StatusConflict)
+	request(t, h, dispute("disp-2", "north-board", "alder", 100), http.StatusConflict)
+
+	view := parse[clearing.Disbursement](t, request(t, h, step{Method: "GET", Path: "/disbursements"}, http.StatusOK))
+	check(t, "payable under dispute", view.Payable, clearing.Allocation{"alder": 800})
+	check(t, "held under dispute", view.Held, clearing.Allocation{"alder": 200})
+	check(t, "disbursable under dispute", view.Disbursable, clearing.Allocation{"alder": 600})
+	check(t, "shares under dispute", view.Shares, []clearing.ShareBalance{
+		{JourneyID: "north-board", Carrier: "alder", Posted: 500, Held: 200, Disbursable: 300},
+		{JourneyID: "west-board", Carrier: "alder", Posted: 300, Held: 0, Disbursable: 300},
+	})
+
+	// The late alight moves 167 cents of north-board from alder to birch.
+	request(t, h, steps[10], http.StatusCreated)
+	request(t, h, steps[13], http.StatusOK)
+
+	h = httpapi.New(open(t, file), fixedNow)
+	receipt = parse[disputeReceipt](t, request(t, h, step{Method: "GET", Path: "/disputes/disp-1"}, http.StatusOK))
+	check(t, "remainder after negative adjustment", receipt.Remaining, int64(33))
+	check(t, "held after negative adjustment", receipt.Held, int64(33))
+	view = parse[clearing.Disbursement](t, request(t, h, step{Method: "GET", Path: "/disbursements"}, http.StatusOK))
+	check(t, "payable after adjustment", view.Payable, clearing.Allocation{"alder": 633, "birch": 167})
+	check(t, "held after adjustment", view.Held, clearing.Allocation{"alder": 33})
+	check(t, "disbursable after adjustment", view.Disbursable, clearing.Allocation{"alder": 600, "birch": 167})
+	check(t, "shares after adjustment", view.Shares, []clearing.ShareBalance{
+		{JourneyID: "north-board", Carrier: "alder", Posted: 333, Held: 33, Disbursable: 300},
+		{JourneyID: "north-board", Carrier: "birch", Posted: 167, Held: 0, Disbursable: 167},
+		{JourneyID: "west-board", Carrier: "alder", Posted: 300, Held: 0, Disbursable: 300},
+	})
+
+	frozenJan := request(t, h, steps[14], http.StatusOK)
+	frozenFeb := request(t, h, step{Method: "GET", Path: "/cycles/2026-02"}, http.StatusOK)
+
+	// Release returns only the remaining 33; the 167 consumed by the clawback stays gone.
+	released := request(t, h, step{Method: "POST", Path: "/disputes/disp-1/release"}, http.StatusOK)
+	receipt = parse[disputeReceipt](t, released)
+	check(t, "returned remainder", receipt.Returned, int64(33))
+	check(t, "released remainder", receipt.Remaining, int64(33))
+	check(t, "released held", receipt.Held, int64(0))
+	check(t, "released status", receipt.Status, "released")
+	view = parse[clearing.Disbursement](t, request(t, h, step{Method: "GET", Path: "/disbursements"}, http.StatusOK))
+	check(t, "held after release", view.Held, clearing.Allocation{})
+	check(t, "disbursable after release", view.Disbursable, clearing.Allocation{"alder": 633, "birch": 167})
+
+	before = revision(t, h)
+	check(t, "release retry", string(request(t, h, step{Method: "POST", Path: "/disputes/disp-1/release"}, http.StatusOK)), string(released))
+	check(t, "retry leaves revision", revision(t, h), before)
+	check(t, "frozen January survives release", string(request(t, h, steps[14], http.StatusOK)), string(frozenJan))
+	check(t, "frozen February survives release", string(request(t, h, step{Method: "GET", Path: "/cycles/2026-02"}, http.StatusOK)), string(frozenFeb))
+	request(t, h, step{Method: "POST", Path: "/disputes/ghost/release"}, http.StatusNotFound)
+
+	// A released share can be disputed again; later adjustments bind the new hold.
+	receipt = parse[disputeReceipt](t, request(t, h, dispute("disp-2", "north-board", "alder", 333), http.StatusCreated))
+	check(t, "reopened after cycle", receipt.AfterCycle, "2026-02")
+	list := parse[[]disputeReceipt](t, request(t, h, step{Method: "GET", Path: "/disputes"}, http.StatusOK))
+	if len(list) != 2 || list[0].ID != "disp-1" || list[1].ID != "disp-2" {
+		t.Fatalf("dispute list: %+v", list)
+	}
+	view = parse[clearing.Disbursement](t, request(t, h, step{Method: "GET", Path: "/disbursements"}, http.StatusOK))
+	check(t, "disbursable with reopened hold", view.Disbursable, clearing.Allocation{"alder": 300, "birch": 167})
+}
